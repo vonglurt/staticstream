@@ -148,6 +148,40 @@ pub fn archive_dir_of(s: &BTreeMap<String, String>) -> String {
     }
 }
 
+/// Where a download is put together before it goes to DIR: WORK, else
+/// ~/.cache/ytq/work. `WORK=off` (or `WORK=`) downloads straight into DIR, as
+/// ytq always did.
+///
+/// Why it exists: a DIR on a slow share (the UTM 9p share runs at about
+/// 5 MB/s) paid for every pass over the file there. A download written to the
+/// share, yt-dlp's metadata remux and its +faststart rewrite, ytq's tagging
+/// and a capture's record and read-back each read or wrote the whole video
+/// again, so a 1.2 GB video spent over 20 minutes in "post-processing". Put
+/// together on a local disk, those passes take seconds, and the share sees
+/// the finished file once.
+pub fn work_dir_of(s: &BTreeMap<String, String>, home: &Path) -> Option<String> {
+    match s.get("WORK").map(|w| w.trim()) {
+        Some(w) if w.is_empty() || matches!(w.to_lowercase().as_str(), "off" | "no" | "0" | "false") => None,
+        Some(w) => Some(w.to_string()),
+        None => Some(format!("{}/.cache/ytq/work", home.display())),
+    }
+}
+
+/// The least free space WORK must have before a download is put together in
+/// it. ytq cannot know a video's size before it starts, and for a moment a
+/// job holds about four copies (the download, yt-dlp's remux, ytq's tagging
+/// and a capture), so the floor is generous; below it ytq writes to DIR.
+const WORK_FLOOR: u64 = 16 << 30;
+
+/// Free bytes on the filesystem holding `dir`, from `df -Pk`. POSIX df rather
+/// than statvfs, whose struct changes shape between the 32- and 64-bit targets.
+fn free_bytes(dir: &str) -> Option<u64> {
+    match run_timeout(Command::new("df").args(["-Pk", dir]), 10) {
+        Ran::Done(0, o, _) => o.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024),
+        _ => None,
+    }
+}
+
 /// The key captures are signed with: SSTR_KEY, or ~/.ssh/id_ed25519 when it
 /// exists and SSTR_KEY is not set at all. `SSTR_KEY=` with nothing after it
 /// means unsigned.
@@ -514,7 +548,12 @@ impl Runner {
             cmd.extend(META_OPTS.iter().map(|s| s.to_string()));
         }
         let format = self.s.get("FORMAT").cloned().unwrap_or_else(|| DEFAULT_FORMAT.into());
-        let out_tmpl = format!("{}/{}", dir.replace('%', "%%").trim_end_matches('/'), NAME);
+        // Put together locally when DIR is on another, slower filesystem;
+        // everything up to the last step happens in `into`, and only the
+        // finished files go to DIR (and ARCHIVE_DIR).
+        let staged = self.staging(&tag, &dir);
+        let into = staged.clone().unwrap_or_else(|| dir.clone());
+        let out_tmpl = format!("{}/{}", into.replace('%', "%%").trim_end_matches('/'), NAME);
         for a in ["--no-playlist", "--newline", "--no-simulate", "-f", &format, "--merge-output-format", "mp4", "--progress", "--no-quiet", "--progress-template", &progress_template(), "--print", "after_move:FILE %(filepath)s"] {
             cmd.push(a.to_string());
         }
@@ -632,7 +671,7 @@ impl Runner {
                     notes = clean_info(v, LONG_FIELDS);
                 }
             } else if let Some(f) = line.strip_prefix("FILE ") {
-                match own_path(f, &dir, &url) {
+                match own_path(f, &into, &url) {
                     Ok(()) => {
                         fname = f.to_string();
                         self.log(&format!("{tag}: file {fname}"));
@@ -752,7 +791,7 @@ impl Runner {
                         Some(Ok(f)) => f.captions.as_ref().ok().map(|(l, t)| (l.as_str(), t.as_str())),
                         _ => None,
                     };
-                    match self.tag_video(&url, &fname, &info, captions, cover.as_deref()) {
+                    match self.tag_video(&url, &fname, &info, captions, cover.as_deref(), staged.is_some()) {
                         Ok(what) => self.log(&format!("{tag}: tagged {fname}: {what}")),
                         Err(why) => self.log(&format!("{tag}: not tagged, so the video is as yt-dlp left it: {why}")),
                     }
@@ -770,16 +809,30 @@ impl Runner {
             let mut video = basename(&fname).to_string();
             let mut stem = splitext(&fname).0.to_string();
             let mut not_archived = String::new();
+            // Where the capture and the stem's .txt end up: ARCHIVE_DIR once
+            // there is a capture, DIR until then. Staged, they are written in
+            // WORK first and moved there last.
+            let adir = archive_dir_of(&self.s);
+            let mut stem_home = dir.clone();
+            let mut capture = String::new();
             if !fname.is_empty() && output != "mp4" {
-                let sstr = format!("{}/{}.sstr", archive_dir_of(&self.s).trim_end_matches('/'), basename(splitext(&fname).0));
+                let sstr = format!("{}/{}.sstr", if staged.is_some() { &into } else { &adir }.trim_end_matches('/'), basename(splitext(&fname).0));
                 live.set("phase", Value::str("archiving to Static Stream"));
                 live.set("since", Value::Num(sys::now()));
                 live.set("last", Value::str(""));
                 live.set("dest", Value::str(&sstr));
                 self.update(&url, vec![("progress", Value::str("archiving")), ("live", live.clone())]);
-                match self.archive(&tag, &url, &fname, &sstr, &info) {
+                // Staged, ARCHIVE_DIR is not touched until the end; one that
+                // cannot be made is refused here, as archive() would refuse it.
+                let ready = match &staged {
+                    Some(_) => fs::create_dir_all(&adir).map_err(|e| format!("cannot make {}: {e}", Path::new(&adir).display())),
+                    None => Ok(()),
+                };
+                match ready.and_then(|()| self.archive(&tag, &url, &fname, &sstr, &info)) {
                     Ok(()) => {
                         stem = splitext(&sstr).0.to_string();
+                        stem_home = adir.clone();
+                        capture = sstr.clone();
                         if output == "sstr" {
                             match fs::remove_file(&fname) {
                                 Ok(()) => {
@@ -868,8 +921,40 @@ impl Runner {
                     }
                 }
             }
+            // Staged: the finished files go where they belong, once each. The
+            // video to DIR, the capture to ARCHIVE_DIR, the .txt beside
+            // whichever of them names it. One that cannot go stays in WORK,
+            // whole, and the done line says so.
+            let mut left = String::new();
+            if let Some(work) = &staged {
+                let txt = format!("{stem}.txt");
+                let moves = [(fname.as_str(), dir.as_str()), (capture.as_str(), adir.as_str()), (txt.as_str(), stem_home.as_str())];
+                for (src, to) in moves {
+                    if src.is_empty() || !Path::new(src).exists() {
+                        continue;
+                    }
+                    live.set("phase", Value::str(format!("moving it into {to}")));
+                    live.set("since", Value::Num(sys::now()));
+                    live.set("last", Value::str(""));
+                    live.set("dest", Value::str(src));
+                    self.update(&url, vec![("progress", Value::str("moving")), ("live", live.clone())]);
+                    let t0 = sys::now();
+                    match self.move_into(&url, &mut live, src, to) {
+                        Ok(dest) => {
+                            self.log(&format!("{tag}: moved {} into {to} in {}", basename(src), fmt_secs(sys::now() - t0)));
+                            if kept == src {
+                                kept = dest;
+                            }
+                        }
+                        Err(why) => {
+                            self.log(&format!("{tag}: {} stays in {work}: {why}", basename(src)));
+                            left = format!(" (left in {work}: {why})");
+                        }
+                    }
+                }
+            }
             if self.update(&url, vec![("status", Value::str("done")), ("file", Value::str(&kept)), ("progress", Value::str("")), ("error", Value::str("")), ("live", Value::Obj(Vec::new()))]).is_some() {
-                self.say(&format!("done: {}{also}{talk}{not_archived}", if kept.is_empty() { title.as_str() } else { basename(&kept) }), false);
+                self.say(&format!("done: {}{also}{talk}{not_archived}{left}", if kept.is_empty() { title.as_str() } else { basename(&kept) }), false);
                 // A playlist that goes on by itself (N) queues its next one now.
                 playlist::on_done(&self.paths, &url);
             }
@@ -891,6 +976,82 @@ impl Runner {
             self.say(&format!("failed: {title} -- {err}"), true);
         }
         End::Finished
+    }
+
+    /// The local folder this download is put together in, or None to write
+    /// straight into `dir`. None when WORK is off, cannot be made, is on the
+    /// same filesystem as DIR (a move there is a rename, and staging buys
+    /// nothing), or has less than WORK_FLOOR free.
+    fn staging(&self, tag: &str, dir: &str) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let work = work_dir_of(&self.s, &self.home)?;
+        if let Err(e) = fs::create_dir_all(&work) {
+            self.log(&format!("{tag}: WORK {work} cannot be made ({e}), so straight into {dir}"));
+            return None;
+        }
+        let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
+        if dev(&work).is_none() || dev(&work) == dev(dir) {
+            return None;
+        }
+        let free = free_bytes(&work).unwrap_or(0);
+        if free < WORK_FLOOR {
+            self.log(&format!("{tag}: WORK {work} has {} free, under {}, so straight into {dir}", fmt_size(free as f64), fmt_size(WORK_FLOOR as f64)));
+            return None;
+        }
+        self.log(&format!("{tag}: putting it together in {work} ({} free), then one copy into {dir}", fmt_size(free as f64)));
+        Some(work)
+    }
+
+    /// Move `src` into `dir` and say where it went. A rename where one will
+    /// do; across filesystems, one copy under a `.moving` name, synced, with
+    /// the original's modification time, renamed into place, and only then
+    /// the original removed. Either the whole file is in `dir` or it is still
+    /// where it was. The live record shows how far the copy has got.
+    fn move_into(&self, url: &str, live: &mut Value, src: &str, dir: &str) -> Result<String, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot make {dir}: {e}"))?;
+        let dest = format!("{}/{}", dir.trim_end_matches('/'), basename(src));
+        if fs::rename(src, &dest).is_ok() {
+            return Ok(dest);
+        }
+        let tmp = format!("{dest}.moving");
+        let copied = (|| -> io::Result<()> {
+            let mut from = fs::File::open(src)?;
+            let meta = from.metadata()?;
+            let total = meta.len() as f64;
+            let mut to = fs::File::create(&tmp)?;
+            // Large writes: the 9p share moves at most msize (128 KiB) a
+            // message, and many small writes pay its round trip each time.
+            let mut buf = vec![0u8; 4 << 20];
+            let mut done = 0u64;
+            let mut shown = Instant::now();
+            loop {
+                let n = from.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                to.write_all(&buf[..n])?;
+                done += n as u64;
+                if shown.elapsed() >= Duration::from_secs(1) {
+                    shown = Instant::now();
+                    live.set("last", Value::str(format!("{} of {}", fmt_size(done as f64), fmt_size(total))));
+                    self.update(url, vec![("live", live.clone())]);
+                }
+            }
+            if let Ok(m) = meta.modified() {
+                let _ = to.set_modified(m);
+            }
+            to.sync_all()?;
+            drop(to);
+            fs::rename(&tmp, &dest)
+        })();
+        if let Err(e) = copied {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot copy it into {dir}: {e}"));
+        }
+        if let Err(e) = fs::remove_file(src) {
+            self.log(&format!("{}: copied into {dir}, but {src} could not be removed: {e}", short(url)));
+        }
+        Ok(dest)
     }
 
     /// Record a finished download into a Static Stream capture at `sstr`, read
@@ -1344,7 +1505,11 @@ impl Runner {
     ///
     /// Everything goes through an FFMETADATA file rather than `-metadata`: a
     /// long talk's transcript is past the 128 KiB Linux allows one argument.
-    fn tag_video(&self, url: &str, file: &str, meta: &Value, captions: Option<(&str, &str)>, cover: Option<&str>) -> Result<String, String> {
+    ///
+    /// `faststart` puts the index first, as yt-dlp's own metadata pass left
+    /// it; without it ffmpeg writes the index last and undoes that. It costs
+    /// one more pass over the file, so it is asked for only on a local disk.
+    fn tag_video(&self, url: &str, file: &str, meta: &Value, captions: Option<(&str, &str)>, cover: Option<&str>, faststart: bool) -> Result<String, String> {
         let (stem, ext) = splitext(file);
         let tmp = format!("{stem}.tagging{ext}");
         let ffmeta = format!("{stem}.ffmetadata");
@@ -1369,6 +1534,9 @@ impl Runner {
         cmd.args(["-map_metadata", "1", "-map_chapters", "1", "-c", "copy"]);
         if cover.is_some() {
             cmd.args([format!("-disposition:v:{videos}"), "attached_pic".to_string()]);
+        }
+        if faststart {
+            cmd.args(["-movflags", "+faststart"]);
         }
         cmd.arg(&tmp);
         let t0 = sys::now();

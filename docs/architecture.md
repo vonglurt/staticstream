@@ -592,6 +592,7 @@ which is the check doing precisely the job it exists for.
 |---|---|---|
 | `DIR` | `~/Downloads/SharedVM` | **the one line that was typed** |
 | `ARCHIVE_DIR` | `~/Downloads/SharedVM` | unset → falls back to `DIR` |
+| `WORK` | `~/.cache/ytq/work` | unset → the built-in fallback; a download is put together there and copied once into a `DIR` on another filesystem (the 9p share), given 16 GiB free |
 | `OUTPUT` | `mp4` | `~/.config/copal/media.conf`, which Copal now installs |
 | `SSTR_KEY` | `~/.ssh/id_ed25519` | unset → the key that exists |
 | `SUBS` | `en,en-orig,en-US,en-GB` | default |

@@ -153,6 +153,10 @@ Settings, if you want them, in ~/.config/ytq/config as KEY=VALUE:
   OUTPUT    what a finished download leaves: sstr (a capture, the default),
             mp4 (the downloaded file, and no capture) or both
   ARCHIVE_DIR  where captures go                        (default: DIR)
+  WORK      a local folder a download is put together in, when DIR is on
+            another filesystem: the merge, the tags and the capture happen
+            there, and DIR gets the finished files in one copy each
+            (default ~/.cache/ytq/work; WORK=off writes straight into DIR)
   SSTR_KEY  the key captures are signed with  (default ~/.ssh/id_ed25519 when
             there is one; SSTR_KEY= for unsigned)
   COMMENTS  how many comments a download may fetch    (default 200; COMMENTS=

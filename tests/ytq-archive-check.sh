@@ -143,6 +143,52 @@ check "mp4: the MP4 and the transcript, no capture ($(files "$H/out"))" '[ "$(fi
 # No capture, but the video is still tagged from the NOTES line, so it is asked for.
 check "mp4: yt-dlp is still asked for the notes the video's tags are made from" 'grep -q "after_move:NOTES" "$H/.local/share/ytq/ytq.log"'
 
+# staged: WORK on another filesystem than DIR, as ~/.cache is to the 9p share.
+# /dev/shm is its own mount; a stub df gives it the free space the floor asks.
+SHM=/dev/shm
+if [ -d "$SHM" ] && [ -w "$SHM" ] && [ "$(stat -c %d "$SHM")" != "$(stat -c %d "$W")" ]; then
+    SW=$(mktemp -d "$SHM/sstr-ytq-work.XXXXXX")
+    trap 'rm -rf "$W" "$SW"' EXIT INT TERM
+    ROOMY="$W/stub-roomy"; mkdir -p "$ROOMY"; cp "$STUB"/* "$ROOMY/"
+    printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\nwork 99999999 1 99999998 1%%%% /w\\n"\n' > "$ROOMY/df"
+    TIGHT="$W/stub-tight"; mkdir -p "$TIGHT"; cp "$STUB"/* "$TIGHT/"
+    printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\nwork 2000000 1000000 1000000 50%%%% /w\\n"\n' > "$TIGHT/df"
+    chmod +x "$ROOMY/df" "$TIGHT/df"
+
+    H=$(home staged OUTPUT=both "WORK=$SW/both")
+    fetch "$H" ARCHIVEAAAA "$ROOMY"
+    check "staged, both: put together in WORK" 'grep -q "putting it together in $SW/both" "$H/.local/share/ytq/ytq.log"'
+    check "staged, both: the MP4, the capture and the transcript in DIR ($(files "$H/out"))" '[ "$(files "$H/out")" = "$N.mp4 $N.sstr $N.txt " ]'
+    check "staged, both: nothing left in WORK ($(files "$SW/both"))" '[ -z "$(files "$SW/both")" ]'
+    "$SSTR" play "$H/out/$N.sstr" -o "$W/staged.play" 2>/dev/null
+    check "staged, both: the capture verifies and plays back as the MP4" '"$SSTR" verify "$H/out/$N.sstr" > /dev/null && cmp -s "$W/staged.play" "$H/out/$N.mp4"'
+    check "staged, both: each file was moved once, by copy" '[ "$(grep -c "moved .* into $H/out in " "$H/.local/share/ytq/ytq.log")" = 3 ]'
+    check "staged, both: the entry names the MP4 in DIR" '[ "$(entry "$H")" = "done HOME/out/$N.mp4" ]'
+    check "staged, both: done, with the transcript" 'grep -qx "done: $N.mp4 + transcript" "$H/notify"'
+
+    H=$(home stagedelse "ARCHIVE_DIR=~/archive" "WORK=$SW/else")
+    fetch "$H" ARCHIVEAAAA "$ROOMY"
+    check "staged, ARCHIVE_DIR: capture and transcript there ($(files "$H/archive"))" '[ "$(files "$H/archive")" = "$N.sstr $N.txt " ]'
+    check "staged, ARCHIVE_DIR: nothing in DIR or WORK" '[ -z "$(files "$H/out")" ] && [ -z "$(files "$SW/else")" ]'
+    check "staged, ARCHIVE_DIR: the entry names the capture there" '[ "$(entry "$H")" = "done HOME/archive/$N.sstr" ]'
+
+    H=$(home stagedrefused "ARCHIVE_DIR=~/blocked/archive" "WORK=$SW/refused")
+    : > "$H/blocked"
+    fetch "$H" ARCHIVEAAAA "$ROOMY"
+    check "staged, refused: the MP4 and the transcript reach DIR ($(files "$H/out"))" '[ "$(files "$H/out")" = "$N.mp4 $N.txt " ]'
+    check "staged, refused: the notification says why" 'grep -q "^done: $N.mp4 + transcript (not archived: cannot make " "$H/notify"'
+
+    H=$(home tight OUTPUT=mp4 "WORK=$SW/tight")
+    fetch "$H" ARCHIVEAAAA "$TIGHT"
+    check "tight: under the floor, straight into DIR" 'grep -q "WORK $SW/tight has .* free, under .*, so straight into" "$H/.local/share/ytq/ytq.log" && [ "$(files "$H/out")" = "$N.mp4 $N.txt " ]'
+
+    H=$(home workoff OUTPUT=mp4 "WORK=off")
+    fetch "$H" ARCHIVEAAAA "$ROOMY"
+    check "WORK=off: straight into DIR, no staging" '! grep -q "putting it together" "$H/.local/share/ytq/ytq.log" && [ "$(files "$H/out")" = "$N.mp4 $N.txt " ]'
+else
+    printf '  --      staged skipped: no /dev/shm on a filesystem of its own\n'
+fi
+
 # real
 if [ "${YTQ_REAL:-1}" != 0 ] && timeout 60 yt-dlp --ignore-config --simulate --no-warnings --print id 'https://www.youtube.com/watch?v=jNQXAC9IVRw' > /dev/null 2>&1; then
     REAL="$W/real"; mkdir -p "$REAL"; cp "$STUB/notify-send" "$STUB/wl-paste" "$STUB/xclip" "$REAL/"
