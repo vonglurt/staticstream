@@ -38,6 +38,11 @@ ytq -- a yt-dlp download queue that watches the clipboard.
   ytq run            download what is queued, in this terminal
   ytq status         what is downloading, the step it is on, what is left
   ytq cookies        retry what was waiting on a Brave sign-in
+  ytq x [signin]     X: whether Brave is signed in, and until when; signin
+                     opens X's sign-in page, for the posts X shows only to
+                     someone signed in, which c then retries with Brave's
+                     cookies (i in the window, on an X post; Sign in to X in
+                     the menu)
   ytq next URL...    queue the next video of the playlist its link named;
                      --auto: go on by itself, one at a time (--yes over 10);
                      --stop: stop going on
@@ -263,6 +268,30 @@ fn cmd_list(ctx: &Ctx) {
     }
     if items.is_empty() {
         println!("the queue is empty");
+    }
+}
+
+/// `x_signin()`: Brave opened on X's sign-in page by copal-x, and what to
+/// tell the person. copal's yt-dlp plugin reads X anonymously; the sign-in,
+/// which Brave keeps, is for a post X shows only to someone signed in, which
+/// the cookie retry (c, `ytq cookies`) then fetches through yt-brave.
+pub fn x_signin() -> String {
+    match Command::new("copal-x").arg("signin").stdin(std::process::Stdio::null()).output() {
+        Ok(o) if o.status.success() => "Brave is open on X's sign-in page: sign in there, and Brave keeps it (ytq x shows until when)".into(),
+        Ok(o) => format!("copal-x signin failed: {}", String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no reason given")),
+        Err(_) => "no copal-x here -- make ytdlp-plugins in ~/code/copal installs it (stage 10 does too)".into(),
+    }
+}
+
+/// `ytq x [status | signin]`: copal-x, for the X sign-in and until when. In a
+/// terminal, `signin` waits until Brave holds the session and says so.
+fn cmd_x(args: &[String]) -> i32 {
+    match Command::new("copal-x").args(args).status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(_) => {
+            eprintln!("ytq: no copal-x here -- make ytdlp-plugins in ~/code/copal installs it (stage 10 does too)");
+            1
+        }
     }
 }
 
@@ -582,6 +611,7 @@ pub fn main(argv: &[String]) -> i32 {
             }
         },
         "cookies" => cmd_cookies(&ctx, run),
+        "x" => cmd_x(&args[1..]),
         "probe" => {
             ctx.mode = Mode::Quiet;
             probe(&ctx, &args[1..])

@@ -21,13 +21,13 @@ use std::time::{Duration, Instant};
 
 use crate::format::json::{self, Value};
 
-use crate::ytq::cli::read_clipboard;
+use crate::ytq::cli::{read_clipboard, x_signin};
 use crate::ytq::live::{live_view, number};
 use crate::ytq::log::{log, Mode};
 use crate::ytq::queue::{self, status, text, title_or_url, RunLock};
 use crate::ytq::runner::{self, brave_ready, run_timeout, Ran, Runner};
 use crate::ytq::term::{self, cut, ljust, Frame, Key, Keys, Screen, Style, Term};
-use crate::ytq::urls::{as_url, py_strip, short};
+use crate::ytq::urls::{self, as_url, py_strip, short};
 use crate::ytq::playlist::{self, Place};
 use crate::ytq::{sys, HISTORY, ORDER};
 
@@ -392,6 +392,14 @@ impl Window {
                 Key::Char('o') if current.is_some() => {
                     r.open_browser(text(current.unwrap(), "url"));
                 }
+                // On an X post: Brave on X's sign-in page, through copal-x,
+                // for a post X shows only to someone signed in; c then
+                // retries it with Brave's cookies. Everything else on X is
+                // read anonymously.
+                Key::Char('i') if current.is_some_and(|it| urls::is_x_post(text(it, "url"))) => {
+                    message = x_signin();
+                    log(&r.paths, &format!("i: {message}"));
+                }
                 _ => {}
             }
         }
@@ -491,7 +499,12 @@ impl Window {
             f.put(2, 2, &cut(EMPTY, w - 3), Style::default());
         }
         let chosen = items.get(*sel as usize).and_then(|it| in_list(it).map(|p| (it, p)));
-        let keys = if chosen.is_some() { format!("{KEYS}  n next in the playlist  N go on") } else { KEYS.to_string() };
+        let x = items.get(*sel as usize).is_some_and(|it| urls::is_x_post(text(it, "url")));
+        let keys = match (chosen.is_some(), x) {
+            (true, _) => format!("{KEYS}  n next in the playlist  N go on"),
+            (false, true) => format!("{KEYS}  i sign in to X"),
+            (false, false) => KEYS.to_string(),
+        };
         f.put(h - 2, 0, &cut(&keys, w - 1), Style { dim: true, ..Style::default() });
         let bottom = match (message.is_empty(), &chosen) {
             (false, _) => message.to_string(),

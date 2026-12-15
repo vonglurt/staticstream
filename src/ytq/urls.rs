@@ -177,6 +177,21 @@ pub fn is_reddit_post(url: &str) -> bool {
     parts.get(at) == Some(&"comments") && parts.get(at + 1).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// `https://(www.|mobile.)x.com/HANDLE/status/ID`, or twitter.com: a post on
+/// X, which copal's yt-dlp plugin keeps (as a video, a slideshow or a card)
+/// and whose thread it reads only with Brave's X sign-in (`copal-x`).
+pub fn is_x_post(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
+    let Some((host, path)) = rest.split_once('/') else { return false };
+    let host = host.to_ascii_lowercase();
+    let host = host.split_once('.').filter(|(sub, _)| matches!(*sub, "www" | "mobile")).map_or(host.as_str(), |(_, h)| h);
+    if !matches!(host, "x.com" | "twitter.com") {
+        return false;
+    }
+    let parts: Vec<&str> = path.split(['/', '?', '#']).collect();
+    parts.len() >= 3 && !parts[0].is_empty() && parts[1] == "status" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `YT_RE.search(text)`: the first id.
 pub fn first_id(text: &str) -> Option<String> {
     let c: Vec<char> = text.chars().collect();
@@ -434,6 +449,17 @@ mod tests {
     #[test]
     fn entities() {
         assert_eq!(html_unescape("a&amp;b &lt;&gt; &#61; &#x3D; &ampx &bogus; &#128;"), "a&b <> = = &x &bogus; \u{20ac}");
+    }
+
+    #[test]
+    fn an_x_post_is_known_by_its_status_link() {
+        assert!(is_x_post("https://x.com/JoshMandell6/status/2132859075595846050"));
+        assert!(is_x_post("https://twitter.com/a/status/1?s=20"));
+        assert!(is_x_post("https://mobile.x.com/a/status/1/photo/2"));
+        assert!(!is_x_post("https://x.com/JoshMandell6"));
+        assert!(!is_x_post("https://x.com/a/status/"));
+        assert!(!is_x_post("https://notx.com/a/status/1"));
+        assert!(!is_x_post("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
     }
 
     #[test]

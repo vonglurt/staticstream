@@ -662,18 +662,32 @@ endpoint, Reddit's from the post's page, YouTube's from the post's page. Its
 `copal_slideshow` then makes them one MP4 inside yt-dlp, before yt-dlp's own
 post-processors run: 5 s a photo, an animated GIF played through, a chapter
 each, the first photo as the cover. An X post of text alone becomes a card
-instead: the author's picture, name, `@handle` and date and the text, wrapped
-by libass, held about as long as it takes to read (5 to 60 s); what it
-replies to or quotes is shown smaller under it, and the card is the cover.
-The notes carry the text exactly, a long post's ("note tweet") in full.
-ytq downloads either as it would any video: it gets an `after_move:` path to
-an MP4, with the true length and chapters in its notes, and names, tags,
-notes and archives it the same way. Only its queue line needed a change: when
-ytq checks the URL, yt-dlp names the photo's extension (`jpg`), the plugin's
-height being already the video's, and `made_ext` shows the `mp4` that is
-kept, so the line reads `1318p mp4`. A Reddit link
-post to an article, such as an SEC filing, is still not media: it is
-rejected as the linked page's "Unsupported URL".
+instead: the author's picture, name, `@handle` and date and the text,
+wrapped by libass, held about as long as it takes to read (5 to 60 s); what
+it replies to or quotes is shown smaller under it, and the card is the
+cover. The notes carry the text exactly, a long post's ("note tweet") in
+full. ytq downloads either as it would any video: it gets an `after_move:`
+path to an MP4, with the true length and chapters in its notes, and names,
+tags, notes and archives it the same way. Only its queue line needed a
+change: when ytq checks the URL, yt-dlp names the photo's extension (`jpg`),
+the plugin's height being already the video's, and `made_ext` shows the
+`mp4` that is kept, so the line reads `1318p mp4`. A Reddit link post to an
+article, such as an SEC filing, is still not media: it is rejected as the
+linked page's "Unsupported URL".
+
+An X post that X shows only to someone signed in -- marked sensitive, or
+from a protected account -- fails with yt-dlp's "... Use --cookies", which
+ytq already counts as a cookie problem: `c` (or `ytq cookies`) retries it
+through yt-brave with Brave's cookies, yt-dlp's own way in. For that Brave
+must be signed in to X: `i` in the window on an X post, `ytq x signin`, or
+Sign in to X in the menu opens X's sign-in page through copal's `copal-x`,
+and Brave keeps the session until X ends it (`ytq x` shows until when, from
+the cookie's date; whether there is one is read from its name, never its
+value). A post's thread -- the author's own replies, "2)" and on -- is not
+read: X shows a conversation only through a private query of its web
+client. A post that says it goes on (a 👇 or 🧵, "thread", "below", "1/")
+gets a line in the log saying so, and each reply's own link can be queued:
+it is a post like any other, read anonymously.
 
 Its Notes block names where a post came from in whichever way its site means
 it — `r/SUBREDDIT` for Reddit, the `@handle` for x.com, the channel for
