@@ -654,6 +654,27 @@ line, the post's details, and the comments the first page holds (about 25 of
 a thread, with their first replies). Without the plugin a Reddit download
 fails as it did before, and ytq asks for a Brave sign-in.
 
+A post of photos is kept as a video. An X post of photos, a Reddit image or
+gallery, and a YouTube community post (`youtube.com/post/ID`) were all "No
+video could be found" to yt-dlp, and ytq rejected them. The same plugin
+package now reads their photos at the stored size: X's from its syndication
+endpoint, Reddit's from the post's page, YouTube's from the post's page. Its
+`copal_slideshow` then makes them one MP4 inside yt-dlp, before yt-dlp's own
+post-processors run: 5 s a photo, an animated GIF played through, a chapter
+each, the first photo as the cover. An X post of text alone becomes a card
+instead: the author's picture, name, `@handle` and date and the text, wrapped
+by libass, held about as long as it takes to read (5 to 60 s); what it
+replies to or quotes is shown smaller under it, and the card is the cover.
+The notes carry the text exactly, a long post's ("note tweet") in full.
+ytq downloads either as it would any video: it gets an `after_move:` path to
+an MP4, with the true length and chapters in its notes, and names, tags,
+notes and archives it the same way. Only its queue line needed a change: when
+ytq checks the URL, yt-dlp names the photo's extension (`jpg`), the plugin's
+height being already the video's, and `made_ext` shows the `mp4` that is
+kept, so the line reads `1318p mp4`. A Reddit link
+post to an article, such as an SEC filing, is still not media: it is
+rejected as the linked page's "Unsupported URL".
+
 Its Notes block names where a post came from in whichever way its site means
 it — `r/SUBREDDIT` for Reddit, the `@handle` for x.com, the channel for
 YouTube when that is not simply the uploader's name again — along with the

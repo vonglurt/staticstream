@@ -443,7 +443,7 @@ impl Runner {
                     f.extend(["", ""]);
                     let (title, height, ext) = (&one_line(f[0]), &one_line(f[1]), &one_line(f[2]));
                     let (title, height, ext) = (title.as_str(), height.as_str(), ext.as_str());
-                    let q = format!("{} {}", if matches!(height, "NA" | "" | "None") { "?".to_string() } else { format!("{height}p") }, ext);
+                    let q = format!("{} {}", if matches!(height, "NA" | "" | "None") { "?".to_string() } else { format!("{height}p") }, made_ext(ext));
                     self.update(url, vec![("status", Value::str("queued")), ("title", Value::str(first_chars(title, 200))), ("quality", Value::str(&q)), ("error", Value::str(""))]);
                     self.log(&format!("queued {title} [{q}] {url} (checked in {took:.1} s)"));
                 } else {
@@ -2163,9 +2163,31 @@ fn format_line(meta: &Value) -> Option<String> {
     Some(bits.join(", ")).filter(|b| !b.is_empty())
 }
 
+/// `made_ext(ext)`: the extension a download ends with, from the one yt-dlp
+/// names when asked. A photo's (jpg, png, webp, gif) means a post of photos
+/// or of text alone, which copal's yt-dlp plugin makes into an MP4 once the
+/// photo or the author's picture is down (copal_slideshow); the queue shows
+/// what will be kept.
+fn made_ext(ext: &str) -> &str {
+    match ext {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" => "mp4",
+        _ => ext,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_post_is_queued_as_the_mp4_it_becomes() {
+        for e in ["jpg", "jpeg", "png", "webp", "gif"] {
+            assert_eq!(made_ext(e), "mp4");
+        }
+        for e in ["mp4", "webm", "m4a", "NA", ""] {
+            assert_eq!(made_ext(e), e);
+        }
+    }
 
     #[test]
     fn quotes_as_shlex() {
