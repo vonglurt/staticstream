@@ -650,8 +650,17 @@ signed-in accounts it gives nothing at all without one; Copal's yt-dlp plugin
 `copal_reddit` (stage 10 writes it into `/etc/yt-dlp/plugins`) reads the
 post's public page instead, after the stock extractor is refused: the video,
 Reddit's captions with their one-cue-a-word karaoke folded into one cue a
-line, the post's details, and the comments the first page holds (about 25 of
-a thread, with their first replies). Without the plugin a Reddit download
+line, the post's details, and the thread: the first page holds about 25
+comments, and the plugin posts the page's own "more comments" forms after
+it, the next top-level comments first and then the hidden replies, until
+`reddit:max_comments` -- ytq's COMMENTS cap, passed for a Reddit URL only, so
+a YouTube run line is unchanged -- or the thread runs out. Its
+`comment_count` stays the post's, so the heading reads `135 of 149`; what
+is missing is mostly deleted. A Reddit thread nests deeper than YouTube's one
+level, so `discussion` draws a reply under the one it answers at any depth,
+a `|  ` per level; a YouTube discussion is drawn as before. A Reddit video
+with no captions answers its caption address with 403, and the plugin then
+offers none rather than that address. Without the plugin a Reddit download
 fails as it did before, and ytq asks for a Brave sign-in.
 
 A post of photos is kept as a video. An X post of photos, a Reddit image or
@@ -665,8 +674,9 @@ each, the first photo as the cover. An X post of text alone becomes a card
 instead: the author's picture, name, `@handle` and date and the text,
 wrapped by libass, held about as long as it takes to read (5 to 60 s); what
 it replies to or quotes is shown smaller under it, and the card is the
-cover. The notes carry the text exactly, a long post's ("note tweet") in
-full. ytq downloads either as it would any video: it gets an `after_move:`
+cover. A Reddit post of text alone becomes the same card: `u/author`, the
+date, the title and the text, around the author's Reddit picture. The notes
+carry the text exactly, a long post's ("note tweet") in full. ytq downloads either as it would any video: it gets an `after_move:`
 path to an MP4, with the true length and chapters in its notes, and names,
 tags, notes and archives it the same way. Only its queue line needed a
 change: when ytq checks the URL, yt-dlp names the photo's extension (`jpg`),

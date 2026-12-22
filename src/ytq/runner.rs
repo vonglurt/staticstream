@@ -30,7 +30,7 @@ use crate::ytq::log::{log, say, splitlines, Mode};
 use crate::ytq::queue::{self, status, text, title_or_url, RunLock};
 use crate::ytq::settings::{DEFAULT_COMMENTS, DEFAULT_FORMAT, DEFAULT_SUBS};
 use crate::ytq::term::printable;
-use crate::ytq::urls::{first_id, py_strip, short, talks};
+use crate::ytq::urls::{first_id, is_reddit_post, py_strip, short, talks};
 use crate::ytq::{brave, playlist, sys, textwrap, warm, Paths, DOWNLOADABLE, PENDING};
 
 pub const COOKIE_WORDS: [&str; 13] =
@@ -1261,6 +1261,12 @@ impl Runner {
     fn fetch_comments(&self, url: &str, cmd: &[String], cap: &str) -> Result<(Vec<Value>, Option<f64>), String> {
         let mut full: Vec<String> = cmd.to_vec();
         let ea = format!("youtube:max_comments={cap}");
+        // Copal's Reddit plugin reads the thread a page at a time, as the site
+        // shows it, and stops at its own max_comments: the same cap, said to it.
+        // Only for Reddit, so a YouTube run line is the Python ytq's, unchanged.
+        if is_reddit_post(url) {
+            full.extend(["--extractor-args".to_string(), format!("reddit:max_comments={cap}")]);
+        }
         for a in [
             "--skip-download", "--no-simulate", "--no-playlist", "--no-warnings", "--write-comments",
             // --write-comments puts the comments in the infojson, and under
@@ -1864,28 +1870,59 @@ pub fn discussion(list: &[Value], total: Option<f64>) -> String {
         _ => commas(shown),
     };
     let mut out = format!("Discussion  ({count})\n");
+    let mut drawn = vec![false; list.len()];
     for (i, c) in list.iter().enumerate() {
         let parent = cfield(c, "parent");
         if !(parent.is_empty() || parent == "root" || !ids.iter().any(|x| *x == parent)) {
             continue;
         }
         out.push('\n');
+        drawn[i] = true;
         out.push_str(&format!("  {}\n", chead(c)));
         for line in textwrap::wrap(&cfield(c, "text"), 74) {
             out.push_str(&format!("    {line}\n"));
         }
-        let me = &ids[i];
-        if me.is_empty() {
-            continue;
-        }
-        for r in list.iter().filter(|r| cfield(r, "parent") == *me) {
-            out.push_str(&format!("    |  {}\n", chead(r)));
-            for line in textwrap::wrap(&cfield(r, "text"), 70) {
-                out.push_str(&format!("    |    {line}\n"));
+        replies(list, &ids, i, 1, &mut drawn, &mut out);
+    }
+    // What no root leads to -- only comments that answer each other in a
+    // ring, which no site sends -- is still drawn, each as a root, so that
+    // every comment counted above is on the page.
+    for i in 0..list.len() {
+        if !drawn[i] {
+            drawn[i] = true;
+            out.push_str(&format!("\n  {}\n", chead(&list[i])));
+            for line in textwrap::wrap(&cfield(&list[i], "text"), 74) {
+                out.push_str(&format!("    {line}\n"));
             }
+            replies(list, &ids, i, 1, &mut drawn, &mut out);
         }
     }
     out
+}
+
+/// The answers to `list[i]`, each under the one it answers, a `|  ` deeper for
+/// every level. A YouTube thread is one level deep and is drawn as it always
+/// was; a Reddit thread goes on, and is followed to its end. `drawn` keeps a
+/// comment from being drawn twice, so ids that answer each other in a ring --
+/// which no site sends, but a forged list could -- end instead of recurring.
+fn replies(list: &[Value], ids: &[String], i: usize, depth: usize, drawn: &mut [bool], out: &mut String) {
+    let me = &ids[i];
+    if me.is_empty() {
+        return;
+    }
+    let bar = "|  ".repeat(depth);
+    let width = 74usize.saturating_sub(4 * depth).max(40);
+    for (j, r) in list.iter().enumerate() {
+        if drawn[j] || cfield(r, "parent") != *me {
+            continue;
+        }
+        drawn[j] = true;
+        out.push_str(&format!("    {bar}{}\n", chead(r)));
+        for line in textwrap::wrap(&cfield(r, "text"), width) {
+            out.push_str(&format!("    {bar}  {line}\n"));
+        }
+        replies(list, ids, j, depth + 1, drawn, out);
+    }
 }
 
 /// `1234567` as `1,234,567`: a comma every three digits from the right.
@@ -2272,6 +2309,32 @@ mod tests {
         assert!(d.contains("\n  @orphan"), "{d}");
         // Without a total there is nothing to compare the count against.
         assert!(discussion(&list, None).starts_with("Discussion  (4)\n"));
+    }
+
+    /// A Reddit thread: a reply to a reply, and deeper, each under its own.
+    #[test]
+    fn a_discussion_follows_replies_to_any_depth() {
+        let list = match json::parse(r#"[
+            {"id":"a","parent":"root","author":"one","text":"Root."},
+            {"id":"b","parent":"a","author":"two","text":"Answer."},
+            {"id":"c","parent":"b","author":"three","text":"Answer to the answer."},
+            {"id":"d","parent":"c","author":"four","text":"And down."},
+            {"id":"e","parent":"a","author":"five","text":"Second answer."},
+            {"id":"x","parent":"y","author":"ring1","text":"r1"},
+            {"id":"y","parent":"x","author":"ring2","text":"r2"}
+        ]"#).unwrap() { Value::Arr(v) => v, _ => panic!("not an array") };
+        let d = discussion(&list, None);
+        assert!(d.contains("\n    |  @two"), "{d}");
+        assert!(d.contains("\n    |  |  @three"), "{d}");
+        assert!(d.contains("\n    |  |    Answer to the answer.\n"), "{d}");
+        assert!(d.contains("\n    |  |  |  @four"), "{d}");
+        // The second answer comes after the first's whole branch, at its level.
+        let (c, e) = (d.find("@four").unwrap(), d.find("@five").unwrap());
+        assert!(c < e && d.contains("\n    |  @five"), "{d}");
+        // Comments that answer each other in a ring: each drawn once, the
+        // first as a root, and the drawing ends.
+        assert!(d.contains("\n  @ring1\n") && d.contains("\n    |  @ring2\n"), "{d}");
+        assert_eq!(d.matches("@ring").count(), 2, "{d}");
     }
 
     #[test]
