@@ -76,7 +76,11 @@ grabbed every link you copied for any other reason would be a nuisance. So the
 habit that works is: copy on the Mac, click the ytq window, and it is queued.
 
 **Sites.** YouTube — watch, shorts, live and embed links, with or without the
-`https://` — plus `x.com` and `reddit.com`. Any `http(s)` URL is queued and
+`https://` — plus `x.com`, `reddit.com` and Hacker News items
+(`news.ycombinator.com/item?id=…`, kept as a card of the story and the whole
+discussion in the .txt). A link to a `.torrent` is downloaded with aria2c into
+a folder of its own, with a .txt of its files and their archive.org links.
+Any other `http(s)` URL is queued and
 handed to yt-dlp, which decides whether it can fetch it; what is
 YouTube-specific is that a whole *page* of text (a bookmarks export, a page of
 notes) is scanned for YouTube links, and that captions are fetched.

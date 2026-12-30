@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Paul Richeson
+"""A stand-in aria2c for ytq-torrent-check.sh. Given a URL it writes the file
+the URL names, out of $FIXTURES; given a .torrent it 'downloads' what the
+check's torrent lists, or fails the way aria2c does while $HOME/broken is
+there. While $HOME/slow is there it waits. Every command line is added to $HOME/aria2c.log."""
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+home = os.environ["HOME"]
+with open(home + "/aria2c.log", "a") as f:
+    f.write(" ".join(args) + "\n")
+last = args[-1]
+where = args[args.index("-d") + 1]
+if last.startswith("http"):
+    src = os.path.join(os.environ["FIXTURES"], last.rstrip("/").rsplit("/", 1)[-1])
+    if not os.path.exists(src):
+        print("[ERROR] CUID#7 - Download aborted. errorCode=3 Resource not found")
+        sys.exit(3)
+    with open(src, "rb") as a, open(os.path.join(where, args[args.index("-o") + 1]), "wb") as b:
+        b.write(a.read())
+    sys.exit(0)
+print("[#2089b0 3B/8B(37%) CN:1 SD:1 DL:3B UL:0B ETA:1s]", flush=True)
+held = time.time() + 20
+while os.path.exists(home + "/slow"):
+    if time.time() > held:
+        print("[ERROR] CUID#7 - errorCode=2 nothing else was let run beside it")
+        sys.exit(2)
+    time.sleep(0.1)
+if os.path.exists(home + "/broken"):
+    print("[ERROR] CUID#7 - Download aborted. errorCode=2 it broke")
+    sys.exit(2)
+for path, size in (("tape/Side A/one [1992].mp3", 5), ("tape/.____padding_file/1", 3)):
+    at = os.path.join(where, path)
+    os.makedirs(os.path.dirname(at), exist_ok=True)
+    with open(at, "wb") as f:
+        f.write(b"x" * size)
+print("12/29 08:14:47 [NOTICE] Download complete: " + where + "/tape")

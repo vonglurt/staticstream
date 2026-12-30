@@ -65,6 +65,16 @@ the video's filename), the description, then the captions as plain text,
 fetched once the video is done. The .mp4 carries the same notes in its
 metadata. See NAME_OPTS, META_OPTS and transcript().
 
+TORRENTS. A link to a .torrent goes in the same list but has a lane of its
+own: one torrent downloads beside one video, and neither waits for the other.
+aria2c does it (doas apk add aria2), with its progress in the window and
+'ytq status'. It gets a folder in DIR named as the
+torrent names itself, with its files, the .torrent, and a .txt: what it is,
+and every file, with its link when it is an archive.org item. Stopped, it
+resumes where it was. It is written straight into DIR, not put together in
+WORK, and OUTPUT does not apply to it. It uploads while it downloads, as
+torrents do, and stops when it is complete. Magnet links are not taken.
+
 CITATIONS. The notes are the parts of a reference someone else can check --
 author, full title, when it was published, the watch URL, when you fetched
 it -- taken at download time, because a title or description can be edited

@@ -10,6 +10,8 @@
 //! template -- and read line by line into the live record the window and
 //! `ytq status` show, whichever ytq is looking.
 
+mod torrent;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -25,12 +27,12 @@ use crate::format::sha256::{hex, Sha256};
 use crate::format::{reader, writer};
 
 use crate::ytq::clean::{clean_info, one_line};
-use crate::ytq::live::{compact, describe, fmt_secs, fmt_size, na, number, py_str, size_of, splitext, stage, stream_of, truthy, PROGRESS_KEYS};
+use crate::ytq::live::{compact, copy_line, describe, fmt_secs, fmt_size, na, number, py_str, size_of, splitext, stage, stream_of, truthy, PROGRESS_KEYS};
 use crate::ytq::log::{log, say, splitlines, Mode};
 use crate::ytq::queue::{self, status, text, title_or_url, RunLock};
 use crate::ytq::settings::{DEFAULT_COMMENTS, DEFAULT_FORMAT, DEFAULT_SUBS};
 use crate::ytq::term::printable;
-use crate::ytq::urls::{first_id, is_reddit_post, py_strip, short, talks};
+use crate::ytq::urls::{first_id, is_hn_item, is_reddit_post, is_torrent, is_x_post, py_strip, short, talks};
 use crate::ytq::{brave, playlist, sys, textwrap, warm, Paths, DOWNLOADABLE, PENDING};
 
 pub const COOKIE_WORDS: [&str; 13] =
@@ -261,9 +263,23 @@ fn file_sha256(path: &str) -> io::Result<String> {
     Ok(hex(&h.finish()))
 }
 
+/// Errors that read like a login check but that no cookie can answer: X's
+/// embed endpoint, which copal_twitter falls back on, takes no account and
+/// since December 2026 answers every post with 403. Waiting on a Brave
+/// sign-in for one of these waits for nothing.
+pub const NOT_COOKIE_WORDS: [&str; 2] = ["embed endpoint", "syndication endpoint"];
+
 pub fn cookie_problem(text: &str) -> bool {
     let t = text.to_lowercase();
-    COOKIE_WORDS.iter().any(|w| t.contains(w))
+    COOKIE_WORDS.iter().any(|w| t.contains(w)) && !NOT_COOKIE_WORDS.iter().any(|w| t.contains(w))
+}
+
+/// `copal-x check`: Brave's X sign-in, and until when ("signed in until 13
+/// Jun 2027"), or None -- not signed in, or no copal-x here (an older one
+/// without `check` answers 2, and counts as not signed in).
+fn x_signed_in() -> Option<String> {
+    let out = Command::new("copal-x").arg("check").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn basename(p: &str) -> &str {
@@ -340,6 +356,11 @@ pub struct Runner {
     pub stop: AtomicBool,
     pub paused: AtomicBool,
     current: Mutex<Current>,
+    /// The torrent under way. Torrents have a lane of their own beside the
+    /// videos': one can take a day, and no video should wait on it.
+    torrent: Mutex<Current>,
+    /// The queue was found empty and run.lock let go: claim nothing more.
+    leaving: AtomicBool,
     pub run: Mutex<RunLock>,
 }
 
@@ -353,6 +374,8 @@ impl Runner {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             current: Mutex::new(Current::default()),
+            torrent: Mutex::new(Current::default()),
+            leaving: AtomicBool::new(false),
             run: Mutex::new(RunLock::default()),
         }
     }
@@ -417,6 +440,9 @@ impl Runner {
 
     /// `check(url)`: can yt-dlp fetch this as an MP4, and at what height?
     pub fn check(&self, url: &str) {
+        if is_torrent(url) {
+            return self.check_torrent(url);
+        }
         let tag = short(url);
         let t0 = sys::now();
         let format = self.s.get("FORMAT").cloned().unwrap_or_else(|| DEFAULT_FORMAT.into());
@@ -467,11 +493,15 @@ impl Runner {
         }
     }
 
-    /// `claim()`: the next download, marked as downloading in one locked step.
-    fn claim(&self) -> Option<(Value, bool)> {
+    /// `claim()`: the next download of one lane, the torrents' or everything
+    /// else's, marked as downloading in one locked step.
+    fn claim(&self, torrents: bool) -> Option<(Value, bool)> {
         queue::edit(&self.paths, |items| {
+            if self.leaving.load(Ordering::SeqCst) {
+                return None;
+            }
             for st in DOWNLOADABLE {
-                if let Some(it) = items.iter_mut().find(|i| status(i) == st) {
+                if let Some(it) = items.iter_mut().find(|i| status(i) == st && is_torrent(text(i, "url")) == torrents) {
                     let cookies = st == "retry-cookies";
                     let attempts = number(it.get("attempts")) + 1.0;
                     let tried = truthy(it.get("cookie_tried")) || cookies;
@@ -748,7 +778,9 @@ impl Runner {
             // Nothing is written to the .txt until the capture is settled, so
             // the notes can name the file that was kept.
             let mut fetched: Option<Result<Fetched, String>> = None;
-            if !fname.is_empty() && !subs.is_empty() && talks(&url) {
+            // A Hacker News item has a discussion but nothing to transcribe:
+            // its card is the story's text, which the notes have already.
+            if !fname.is_empty() && !subs.is_empty() && talks(&url) && !is_hn_item(&url) {
                 live.set("phase", Value::str("fetching the transcript"));
                 live.set("since", Value::Num(sys::now()));
                 live.set("last", Value::str(""));
@@ -963,7 +995,14 @@ impl Runner {
         let err = first_chars(&tail.last().cloned().unwrap_or_else(|| format!("yt-dlp exited {rc}")), 300);
         let cookie_tried = truthy(it.get("cookie_tried"));
         let clear = |st: &str| vec![("status", Value::str(st)), ("error", Value::str(&err)), ("progress", Value::str("")), ("live", Value::Obj(Vec::new()))];
-        if cookie_problem(&err) && !cookie_tried {
+        let x_session = if cookie_problem(&err) && !cookie_tried && is_x_post(&url) { x_signed_in() } else { None };
+        if let Some(until) = x_session {
+            // Brave is signed in to X already: a sign-in page would change
+            // nothing, and would wait on a cookie write that never comes.
+            // The cookie retry goes straight back in the queue.
+            self.log(&format!("{tag}: that reads like a login check, and Brave is signed in to X ({until}); retrying with its cookies now"));
+            self.update(&url, clear("retry-cookies"));
+        } else if cookie_problem(&err) && !cookie_tried {
             self.log(&format!("{tag}: that reads like a login, age or bot check; waiting on a Brave sign-in"));
             if self.update(&url, clear("cookies")).is_some() {
                 self.open_for_signin(&url);
@@ -1024,6 +1063,9 @@ impl Runner {
             let mut buf = vec![0u8; 4 << 20];
             let mut done = 0u64;
             let mut shown = Instant::now();
+            // The last ten intervals, for a recent speed and the time left.
+            let mut seen: std::collections::VecDeque<(f64, f64)> = std::collections::VecDeque::from([(0.0, 0.0)]);
+            let began = Instant::now();
             loop {
                 let n = from.read(&mut buf)?;
                 if n == 0 {
@@ -1033,7 +1075,11 @@ impl Runner {
                 done += n as u64;
                 if shown.elapsed() >= Duration::from_secs(1) {
                     shown = Instant::now();
-                    live.set("last", Value::str(format!("{} of {}", fmt_size(done as f64), fmt_size(total))));
+                    seen.push_back((began.elapsed().as_secs_f64(), done as f64));
+                    if seen.len() > 11 {
+                        seen.pop_front();
+                    }
+                    live.set("last", Value::str(copy_line(done as f64, total, seen.make_contiguous())));
                     self.update(url, vec![("live", live.clone())]);
                 }
             }
@@ -1101,23 +1147,32 @@ impl Runner {
     /// The window's d on the entry being downloaded: yt-dlp goes at once. The
     /// entry is already gone from the queue, so there is nothing to put back.
     pub fn kill_if_current(&self, url: &str) {
-        let cur = self.current.lock().unwrap();
-        if cur.url == url {
-            if let Some(pid) = cur.pid {
-                let _ = sys::kill_group(pid, sys::SIGTERM);
+        for lane in [&self.current, &self.torrent] {
+            let cur = lane.lock().unwrap();
+            if cur.url == url {
+                if let Some(pid) = cur.pid {
+                    let _ = sys::kill_group(pid, sys::SIGTERM);
+                }
             }
         }
     }
 
-    /// `stop_current(why)`: kill the download under way and put its entry back as it was.
+    /// `stop_current(why)`: kill what is under way, in both lanes, and put
+    /// each entry back as it was.
     pub fn stop_current(&self, why: &str) {
-        let cur = self.current.lock().unwrap();
+        self.stop_lane(&self.current, why);
+        self.stop_lane(&self.torrent, why);
+    }
+
+    fn stop_lane(&self, lane: &Mutex<Current>, why: &str) {
+        let cur = lane.lock().unwrap();
         let Some(pid) = cur.pid else { return };
         let url = cur.url.clone();
         let now = sys::now();
         self.log(&format!(
-            "{}: stopping yt-dlp (pid {}) while {}, {} in, because {}. Back in the queue; finished parts and .part files stay, and the next attempt picks them up.",
+            "{}: stopping {} (pid {}) while {}, {} in, because {}. Back in the queue; finished parts and .part files stay, and the next attempt picks them up.",
             short(&url),
+            if is_torrent(&url) { "aria2c" } else { "yt-dlp" },
             pid,
             if cur.phase.is_empty() { "?" } else { &cur.phase },
             fmt_secs(now - cur.started),
@@ -1165,13 +1220,33 @@ impl Runner {
                 }
             }
         });
+        // The torrents' lane: one at a time too, beside the video under way.
+        // It ends with the process, or once `leaving` says the queue is done.
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            let over = || me.stop.load(Ordering::SeqCst) || me.leaving.load(Ordering::SeqCst) || interrupted();
+            while !over() {
+                let next = queue::snapshot(&me.paths).iter().any(|i| is_torrent(text(i, "url")) && DOWNLOADABLE.contains(&status(i)));
+                match if next && !me.paused.load(Ordering::SeqCst) { me.claim(true) } else { None } {
+                    Some((it, _)) => {
+                        if interactive {
+                            println!("fetching  {}", printable(title_or_url(&it)));
+                        }
+                        if let End::Interrupted = me.download_torrent(&it) {
+                            return;
+                        }
+                    }
+                    None => me.sleep_watching(Duration::from_secs(1)),
+                }
+            }
+        });
         while !self.stop.load(Ordering::SeqCst) {
             if interrupted() {
                 return Err(());
             }
             let items = queue::snapshot(&self.paths);
-            if !self.paused.load(Ordering::SeqCst) && items.iter().any(|i| DOWNLOADABLE.contains(&status(i))) {
-                if let Some((it, cookies)) = self.claim() {
+            if !self.paused.load(Ordering::SeqCst) && items.iter().any(|i| !is_torrent(text(i, "url")) && DOWNLOADABLE.contains(&status(i))) {
+                if let Some((it, cookies)) = self.claim(false) {
                     if interactive {
                         println!("{}  {}", if cookies { "with Brave's cookies" } else { "fetching" }, printable(title_or_url(&it)));
                     }
@@ -1212,6 +1287,7 @@ impl Runner {
                 if items.iter().any(|i| PENDING.contains(&status(i))) {
                     return false;
                 }
+                self.leaving.store(true, Ordering::SeqCst);
                 self.run.lock().unwrap().release();
                 log(&self.paths, &format!("runner {}: the queue is empty, leaving", std::process::id()));
                 true
@@ -1284,7 +1360,14 @@ impl Runner {
         }
         let tag = short(url);
         let t0 = sys::now();
-        self.log(&format!("{tag}: fetching the discussion, at most {cap} comments"));
+        // Hacker News sends the whole thread in a page or two: all of it is
+        // read, past the cap, since the cap is there for what each comment
+        // costs to fetch and these cost nothing more.
+        if is_hn_item(url) {
+            self.log(&format!("{tag}: fetching the discussion, all of it"));
+        } else {
+            self.log(&format!("{tag}: fetching the discussion, at most {cap} comments"));
+        }
         self.log(&format!("run: {}", full.iter().map(|c| shlex_quote(c)).collect::<Vec<_>>().join(" ")));
         let (code, out, err) = match run_timeout(Command::new(&full[0]).args(&full[1..]), 600) {
             Ran::Done(c, o, e) => (c, o, e),
@@ -2249,6 +2332,9 @@ mod tests {
         assert!(n.starts_with("Me at the zoo\n\nNotes\n  Title:      Me at the zoo\n  Author:     jawed\n"), "{n}");
         assert!(n.contains("  License:    not stated\n  Video:      jawed-Me_at_the_zoo_jNQXAC9IVRw.mp4\n  Captions:   en, written by the uploader\n\nDescription\ndesc\n\nTranscript\n"), "{n}");
         assert!(cookie_problem("ERROR: Sign in to confirm you're not a bot") && !cookie_problem("HTTP Error 500"));
+        assert!(cookie_problem("ERROR: [download] Got error: HTTP Error 403: Forbidden"));
+        assert!(!cookie_problem("ERROR: [twitter+copal] 1: Unable to download JSON metadata: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>) -- the syndication endpoint"));
+        assert!(!cookie_problem("ERROR: [twitter+copal] 1: X's embed endpoint refused the post (HTTP status 403), and X's own answer did not reach the post"));
     }
 
     #[test]

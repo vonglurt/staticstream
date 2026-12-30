@@ -84,6 +84,26 @@ pub fn fmt_secs(s: f64) -> String {
     }
 }
 
+/// The line a copy shows while it runs: how far, and, from `seen` (the
+/// (seconds, bytes) samples of the last few intervals, oldest first), the
+/// recent speed and the time left at that speed. Over a window in which
+/// nothing was written it says it has stalled, and for how long.
+pub fn copy_line(done: f64, total: f64, seen: &[(f64, f64)]) -> String {
+    let mut line = format!("{} of {}", fmt_size(done), fmt_size(total));
+    if let (Some(&(t0, b0)), Some(&(t1, b1))) = (seen.first(), seen.last()) {
+        let dt = t1 - t0;
+        if dt > 0.0 {
+            let rate = (b1 - b0) / dt;
+            if rate > 0.0 {
+                line += &format!(", {}/s over the last {}, {} left", fmt_size(rate), fmt_secs(dt), fmt_secs((total - done) / rate));
+            } else {
+                line += &format!(", stalled for {}", fmt_secs(dt));
+            }
+        }
+    }
+    line
+}
+
 pub const PROGRESS_KEYS: [&str; 14] = ["pct", "got_b", "total_b", "est_b", "speed", "eta", "elapsed", "frag", "frags", "format", "vcodec", "acodec", "height", "state"];
 
 /// Python's `\S+` at the start of s: its length in bytes.
@@ -225,6 +245,10 @@ pub fn describe(lv: &Value) -> String {
     } else {
         String::new()
     };
+    // A torrent has no streams to name: it says how much it is.
+    if ph == "downloading" && truthy(lv.get("torrent")) {
+        return format!("downloading a torrent: {}", py_str(lv.get("torrent").unwrap()));
+    }
     if ph == "downloading" || ph == "already on disk" {
         return format!("{ph}{part}: {}", stream_of(lv));
     }
@@ -333,7 +357,7 @@ pub fn live_view(it: &Value, width: i64, now: f64) -> Vec<String> {
     let parts_done = number(lv.get("parts_done")) as i64;
     let overall = [
         format!("attempt {attempts}"),
-        if truthy(lv.get("cookies")) { "with Brave's cookies".into() } else { "plain yt-dlp".into() },
+        if truthy(lv.get("cookies")) { "with Brave's cookies".into() } else if truthy(lv.get("torrent")) { "aria2c".into() } else { "plain yt-dlp".into() },
         if truthy(lv.get("started")) { format!("started {} ago", fmt_secs(now - number(lv.get("started")))) } else { String::new() },
         if truthy(lv.get("parts_done")) {
             format!("{} fetched in {} part{}", fmt_size(number(lv.get("done_b"))), parts_done, if parts_done == 1 { "" } else { "s" })
@@ -348,7 +372,7 @@ pub fn live_view(it: &Value, width: i64, now: f64) -> Vec<String> {
         rows.push(format!("file     {}", dest.rsplit('/').next().unwrap_or("")));
     }
     if truthy(lv.get("last")) {
-        rows.push(format!("yt-dlp   {}", py_str(lv.get("last").unwrap())));
+        rows.push(format!("{:<9}{}", if truthy(lv.get("torrent")) { "aria2c" } else { "yt-dlp" }, py_str(lv.get("last").unwrap())));
     }
     rows
 }
@@ -371,6 +395,19 @@ mod tests {
         assert_eq!(fmt_size(8e9), "7.5 GiB");
         assert_eq!(fmt_secs(2.9), "0:02");
         assert_eq!(fmt_secs(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn a_copys_speed_and_time_left() {
+        let g = 1024.0 * 1024.0 * 1024.0;
+        let m = 1024.0 * 1024.0;
+        assert_eq!(copy_line(1.4 * g, 2.2 * g, &[]), "1.4 GiB of 2.2 GiB");
+        assert_eq!(copy_line(1.4 * g, 2.2 * g, &[(5.0, 1.4 * g)]), "1.4 GiB of 2.2 GiB");
+        // 20 MiB in 10 s: 2 MiB/s, and 0.8 GiB to go is 409.6 s.
+        let seen = [(0.0, 1.4 * g - 20.0 * m), (4.0, 1.4 * g - 12.0 * m), (10.0, 1.4 * g)];
+        assert_eq!(copy_line(1.4 * g, 2.2 * g, &seen), "1.4 GiB of 2.2 GiB, 2.0 MiB/s over the last 0:10, 6:49 left");
+        let still = [(0.0, 1.4 * g), (10.0, 1.4 * g)];
+        assert_eq!(copy_line(1.4 * g, 2.2 * g, &still), "1.4 GiB of 2.2 GiB, stalled for 0:10");
     }
 
     #[test]

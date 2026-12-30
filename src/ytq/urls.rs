@@ -157,10 +157,21 @@ pub fn youtube_ids(text: &str) -> Vec<String> {
 /// video does, as in the Python ytq. So does a Reddit post: yt-dlp's own
 /// Reddit extractor has neither, and reads nothing at all now without an
 /// account, but Copal's yt-dlp plugin (copal_reddit, written by stage 10)
-/// reads the post's page and gives both. Other sites are asked for neither,
-/// as before.
+/// reads the post's page and gives both. So does a Hacker News item, through
+/// copal_hackernews, which keeps the story as a card and its whole thread as
+/// comments. Other sites are asked for neither, as before.
 pub fn talks(url: &str) -> bool {
-    first_id(url).is_some() || is_reddit_post(url)
+    first_id(url).is_some() || is_reddit_post(url) || is_hn_item(url)
+}
+
+/// `https://news.ycombinator.com/item?id=N`: a Hacker News item, whose
+/// thread copal_hackernews reads from its page.
+pub fn is_hn_item(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
+    let Some((host, path)) = rest.split_once('/') else { return false };
+    let Some(query) = path.strip_prefix("item?") else { return false };
+    host.eq_ignore_ascii_case("news.ycombinator.com")
+        && query.split(['&', '#']).any(|kv| kv.strip_prefix("id=").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// `https://(www.|old.|new.)reddit.com/r/NAME/comments/ID...`, or `/user/`.
@@ -190,6 +201,27 @@ pub fn is_x_post(url: &str) -> bool {
     }
     let parts: Vec<&str> = path.split(['/', '?', '#']).collect();
     parts.len() >= 3 && !parts[0].is_empty() && parts[1] == "status" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A link to a `.torrent`, which aria2c downloads and not yt-dlp: a path that
+/// ends in it, whatever query or fragment follows.
+pub fn is_torrent(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    path.contains('/') && path.to_ascii_lowercase().ends_with(".torrent") && !path.ends_with("/.torrent")
+}
+
+/// The item an archive.org download belongs to: `https://archive.org/download/ID/...`.
+pub fn archive_item(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let rest = rest.strip_prefix("www.").unwrap_or(rest).strip_prefix("archive.org/download/")?;
+    let id = rest.split(['/', '?', '#']).next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))).then(|| id.to_string())
+}
+
+/// A path as a URL spells it: each byte but the unreserved ones and `/` as %XX.
+pub fn percent_encode(path: &str) -> String {
+    path.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// `YT_RE.search(text)`: the first id.
@@ -370,6 +402,18 @@ mod tests {
 
     /// The test excerpt of the ytq report, IV-B: eight ids, in bookmark order.
     #[test]
+    fn a_torrent_link_is_told_from_a_page_about_one() {
+        assert!(is_torrent("https://archive.org/download/rave-tapes-1992/rave-tapes-1992_archive.torrent"));
+        assert!(is_torrent("http://x.org/a.TORRENT?key=1#t"));
+        for no in ["https://x.org/watch?file=a.torrent", "https://x.torrent", "https://x.org/a.torrent.html", "ftp://x.org/a.torrent"] {
+            assert!(!is_torrent(no), "{no}");
+        }
+        assert_eq!(archive_item("https://archive.org/download/rave-tapes-1992/x.torrent").as_deref(), Some("rave-tapes-1992"));
+        assert_eq!(archive_item("https://notarchive.org/download/a/x.torrent"), None);
+        assert_eq!(percent_encode("a b/[Ha\u{e7}].mp3"), "a%20b/%5BHa%C3%A7%5D.mp3");
+    }
+
+    #[test]
     fn the_reports_excerpt() {
         let text = r#"<DT><A HREF="https://www.youtube.com/watch?v=sK99WuaU_k8" ICON="data:image/png;base64,iVBORw0KGgo=">x</A>
 <DT><A HREF="https://www.youtube.com/shorts/3mxgcs10PoI">s</A>
@@ -460,6 +504,12 @@ mod tests {
         assert!(!is_x_post("https://x.com/a/status/"));
         assert!(!is_x_post("https://notx.com/a/status/1"));
         assert!(!is_x_post("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_hn_item("https://news.ycombinator.com/item?id=51084326"));
+        assert!(is_hn_item("https://news.ycombinator.com/item?id=51084326&p=2"));
+        assert!(talks("https://news.ycombinator.com/item?id=51084326"));
+        assert!(!is_hn_item("https://news.ycombinator.com/user?id=pg"));
+        assert!(!is_hn_item("https://news.ycombinator.com/item?id="));
+        assert!(!is_hn_item("https://news.ycombinator.com.evil.example/item?id=1"));
     }
 
     #[test]

@@ -666,8 +666,10 @@ fails as it did before, and ytq asks for a Brave sign-in.
 A post of photos is kept as a video. An X post of photos, a Reddit image or
 gallery, and a YouTube community post (`youtube.com/post/ID`) were all "No
 video could be found" to yt-dlp, and ytq rejected them. The same plugin
-package now reads their photos at the stored size: X's from its syndication
-endpoint, Reddit's from the post's page, YouTube's from the post's page. Its
+package now reads their photos at the stored size: X's from the post's own
+GraphQL answer (a guest's, which the stock extractor has already read; X's
+syndication endpoint, used at first, has refused every post with 403 since
+December 2026), Reddit's from the post's page, YouTube's from the post's page. Its
 `copal_slideshow` then makes them one MP4 inside yt-dlp, before yt-dlp's own
 post-processors run: 5 s a photo, an animated GIF played through, a chapter
 each, the first photo as the cover. An X post of text alone becomes a card
@@ -698,6 +700,41 @@ read: X shows a conversation only through a private query of its web
 client. A post that says it goes on (a 👇 or 🧵, "thread", "below", "1/")
 gets a line in the log saying so, and each reply's own link can be queued:
 it is a post like any other, read anonymously.
+
+A `.torrent` link never reaches yt-dlp, whose generic extractor would keep
+the .torrent itself as a "direct video link". `src/ytq/runner/torrent.rs`
+reads it, and runs aria2c the way the runner runs yt-dlp: one foreground
+child, no daemon and no RPC, its progress line parsed into the live record.
+The payload goes straight into `DIR/NAME/`, never through WORK, because a
+torrent can be larger than the local disk and a resume needs the partial
+files in place. Before it starts, the free space is checked against what is
+still missing; after it ends, every file's size is checked against the
+torrent and the padding files (BEP 47) are removed.
+
+Torrents have a lane of their own. `serve()` runs a second thread that claims
+only `.torrent` entries, while its main loop claims everything else, so one
+torrent and one video download at once: a torrent can take a day, and no
+video waits on it. It is still one queue file and one `run.lock`, and the
+runner leaves only when both lanes are done.
+
+A cookie problem on an X post first asks `copal-x check` whether Brave is
+signed in to X already. If it is, a sign-in page would change nothing, and
+the wait it starts -- for Brave to write its cookie file -- would last until
+something else made Brave write it (21 minutes, the first time it was
+seen): ytq puts the post straight back as a cookie retry instead, and the
+log says so. A cookie problem is also never one that names X's embed
+(syndication) endpoint, which takes no account at all (`NOT_COOKIE_WORDS`).
+
+A Hacker News item (`news.ycombinator.com/item?id=N`) is kept by
+copal_hackernews, which yt-dlp lacked: the story as a card -- the title and
+its site, an Ask or Show HN's text, the points, the comment count and the
+address it links to, around HN's own icon -- and its discussion from the
+item's own page, in HN's order, each comment under the one it answers, a
+[flagged] or [deleted] one kept as that so its replies keep their place.
+HN sends the whole thread in a page or two, so all of it is read, past the
+COMMENTS cap (which is there for what each comment costs to fetch); empty
+COMMENTS still asks for none. The article the story links to is not
+fetched; a video it links to can be queued by its own address.
 
 Its Notes block names where a post came from in whichever way its site means
 it — `r/SUBREDDIT` for Reddit, the `@handle` for x.com, the channel for
