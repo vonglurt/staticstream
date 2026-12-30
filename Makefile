@@ -71,6 +71,7 @@ check: deps ## what a commit must pass: no external crates, the tests, an offlin
 	@WS='$(CURDIR)/target/release/sstr-workspace' sh tests/workspace-check.sh
 	@YTQ='$(YTQ_BIN)' sh tests/ytq-hostile-check.sh
 	@YTQ='$(YTQ_BIN)' sh tests/ytq-torrent-check.sh
+	@YTQ='$(YTQ_BIN)' sh tests/ytq-post-check.sh
 	@sh tests/shell-check.sh
 	@sh tests/shell-lint.sh
 	@printf '  ok      check passed\n'
@@ -116,6 +117,11 @@ shell-check:
 ytq-hostile-check: ## the Rust ytq against a yt-dlp whose every field carries an attack: commands, control characters, forged rows, tags
 	@$(CARGO) build --release --offline --locked --quiet
 	@VERBOSE=1 sh tests/ytq-hostile-check.sh
+
+.PHONY: ytq-post-check
+ytq-post-check: ## ytq on an X post, against a stand-in yt-dlp: words kept when queued, captions, pasted replies
+	@$(CARGO) build --release --offline --locked --quiet
+	@VERBOSE=1 sh tests/ytq-post-check.sh
 
 .PHONY: ytq-torrent-check
 ytq-torrent-check: ## ytq on a .torrent link, against a stand-in aria2c: the folder, the .txt, the filler, a retry

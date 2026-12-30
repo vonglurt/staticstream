@@ -74,7 +74,7 @@ answers to the name, the key does nothing.
 
 ```
 ytq clip | add URL… | run | status | cookies | list | clear
-ytq transcript URL | ytq --help
+ytq transcript URL | ytq talk URL | ytq --help
 sstr record | play | verify | armor | unarmor | recv | paths
 sstr ytq …                     the same program under another name
 sstr-workspace [DIR]
@@ -441,6 +441,17 @@ returns nothing, and the public syndication endpoint returns a conversation
 *count* and no replies. On an X post the count is recorded and the discussion
 is absent. That is a hole with a name, not a silence.
 
+A person can fill it. They read the replies in their browser, select them and
+copy, and `ytq talk URL` (`src/ytq/talk.rs`) takes the copy apart into a
+**Conversation** section, always the last of the post's `.txt`. It is not
+called a Discussion because it holds less: a copy does not say who answered
+whom, so it is a flat list; its times are "2h", so they are written "about";
+a reply X had shortened is marked as cut; the advertisements are left out. X
+drops the replies that have scrolled away, so a thread takes several copies:
+at a terminal it waits for them, and each adds only what is new, by handle
+and words. Another download of the
+post writes its `.txt` anew and carries the section over.
+
 ---
 
 ## 7. The reference card
@@ -687,6 +698,18 @@ the plugin's height being already the video's, and `made_ext` shows the
 article, such as an SEC filing, is still not media: it is rejected as the
 linked page's "Unsupported URL".
 
+An X video usually has captions X made itself, in its HLS playlist, and
+yt-dlp lists them as subtitles. The transcript run therefore asks for them on
+an X post too. yt-dlp cannot say who wrote them, so the Captions row says
+"from X: nearly always its speech recognition". A post without any is not a
+failure: its done line says `+ notes`.
+
+A post can be deleted between the queue and the download. The check has read
+it by then, so an X or Reddit post's fields are kept from the check in
+`posts/` beside the queue (`src/ytq/seen.rs`). A download that fails for good
+writes them out as the `.txt`, saying why there is no video; one that
+succeeds removes them; an unused one goes after 90 days.
+
 An X post that X shows only to someone signed in -- marked sensitive, or
 from a protected account -- fails with yt-dlp's "... Use --cookies", which
 ytq already counts as a cookie problem: `c` (or `ytq cookies`) retries it
@@ -803,7 +826,8 @@ nothing else while the share is up.
 | `ytq-window-crosscheck` | the window beside the Python one, in tmux | 133 |
 | `workspace-check` | the Browser's columns against `ls`, the keys, the frame | 80 |
 | `ytq-hostile-check` | ytq against a yt-dlp whose every field carries an attack: nothing run, no control character kept or printed, no forged row, the tags whole, no file touched that is not the download's | 36 |
-| | **total** | **436** |
+| `ytq-post-check` | an X post: its words kept when queued and written when it is gone, its captions, its pasted replies | 17 |
+| | **total** | **453** |
 | `shell-check` | a shell is started by the Workspace's Services and nowhere else | — |
 | `shell-lint` | shellcheck over every script here, these checks included: anything it says fails, and so does a script with no `set -u` or a guessable name in `/tmp` | — |
 

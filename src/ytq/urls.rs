@@ -192,15 +192,21 @@ pub fn is_reddit_post(url: &str) -> bool {
 /// X, which copal's yt-dlp plugin keeps (as a video, a slideshow or a card)
 /// and whose thread it reads only with Brave's X sign-in (`copal-x`).
 pub fn is_x_post(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
-    let Some((host, path)) = rest.split_once('/') else { return false };
+    x_post_id(url).is_some()
+}
+
+/// The ID of `is_x_post`'s link. The rest of one varies -- the handle's case,
+/// the tracking after the `?` -- and this does not.
+pub fn x_post_id(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
     let host = host.to_ascii_lowercase();
     let host = host.split_once('.').filter(|(sub, _)| matches!(*sub, "www" | "mobile")).map_or(host.as_str(), |(_, h)| h);
     if !matches!(host, "x.com" | "twitter.com") {
-        return false;
+        return None;
     }
     let parts: Vec<&str> = path.split(['/', '?', '#']).collect();
-    parts.len() >= 3 && !parts[0].is_empty() && parts[1] == "status" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit())
+    (parts.len() >= 3 && !parts[0].is_empty() && parts[1] == "status" && !parts[2].is_empty() && parts[2].bytes().all(|b| b.is_ascii_digit())).then(|| parts[2])
 }
 
 /// A link to a `.torrent`, which aria2c downloads and not yt-dlp: a path that
@@ -500,6 +506,7 @@ mod tests {
         assert!(is_x_post("https://x.com/JoshMandell6/status/2132859075595846050"));
         assert!(is_x_post("https://twitter.com/a/status/1?s=20"));
         assert!(is_x_post("https://mobile.x.com/a/status/1/photo/2"));
+        assert_eq!(x_post_id("https://x.com/a/status/12?s=20"), Some("12"));
         assert!(!is_x_post("https://x.com/JoshMandell6"));
         assert!(!is_x_post("https://x.com/a/status/"));
         assert!(!is_x_post("https://notx.com/a/status/1"));

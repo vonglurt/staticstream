@@ -6,6 +6,7 @@
 //! help -- plus two probes the crosscheck uses to hold this to the Python ytq.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use crate::ytq::log::{log, say, Mode};
 use crate::ytq::queue::{self, status, text, title_or_url, RunLock};
 use crate::ytq::runner::{brave_ready, run_timeout, Ran, Runner, NAME};
 use crate::ytq::term::printable;
-use crate::ytq::urls::{as_url, py_strip, short, talks, youtube_urls};
+use crate::ytq::urls::{as_url, is_x_post, py_strip, short, talks, youtube_urls};
 use crate::ytq::{playlist, settings, Paths, HISTORY, ORDER, PENDING};
 
 /// The Python ytq's own header, which its help prints.
@@ -46,7 +47,14 @@ ytq -- a yt-dlp download queue that watches the clipboard.
   ytq next URL...    queue the next video of the playlist its link named;
                      --auto: go on by itself, one at a time (--yes over 10);
                      --stop: stop going on
-  ytq transcript URL...  just the captions, as text, for YouTube videos and Reddit posts
+  ytq transcript URL...  just the captions, as text, for YouTube videos and
+                     for Reddit and X posts
+  ytq talk URL [-]   the replies under an X post, from the clipboard into the
+                     post's .txt, without the advertisements. It waits: on the
+                     post's page select the replies and copy, scroll, copy
+                     again -- X drops replies as you scroll -- and each copy
+                     adds what is new, until Ctrl+C. - reads them from
+                     standard input instead
   ytq list           every entry: queued, done, waiting, failed
   ytq retry URL...   put an entry back in the queue (r in the window)
   ytq forget URL...  take an entry out of the queue (d in the window); the
@@ -63,7 +71,10 @@ RickAstley-Cafe_Tour_Part_2_3_4K_dQw4w9WgXcQ.txt beside it: Notes (full title,
 author, URL, published and downloaded times, any license the site states,
 the video's filename), the description, then the captions as plain text,
 fetched once the video is done. The .mp4 carries the same notes in its
-metadata. See NAME_OPTS, META_OPTS and transcript().
+metadata. See NAME_OPTS, META_OPTS and transcript(). An X video gets the
+transcript too when X has captions for it; X's replies are not read, and
+'ytq talk' takes them from a copy. An X or Reddit post's words are kept when
+it is queued, so one deleted before its download still leaves its .txt.
 
 TORRENTS. A link to a .torrent goes in the same list but has a lane of its
 own: one torrent downloads beside one video, and neither waits for the other.
@@ -305,6 +316,32 @@ fn cmd_x(args: &[String]) -> i32 {
     }
 }
 
+/// `ytq talk URL` at a terminal: each copy of the replies goes in as it is
+/// made, until Ctrl+C, which can cost nothing: the file is replaced whole.
+fn talk_wait(ctx: &Ctx, runner: &Runner, url: &str, mut raw: String) -> i32 {
+    println!("Select the replies on the post's page and copy them; scroll, and copy again. Ctrl+C when done.");
+    loop {
+        // Anything else that is copied meanwhile is not for this.
+        if !crate::ytq::talk::parse(&raw, now()).is_empty() {
+            match runner.talk(url, &raw) {
+                Ok((path, fresh, n)) => println!("{fresh} new, {n} in {}", ctx.tilde(&path)),
+                Err(why) => {
+                    eprintln!("ytq: {why}");
+                    return 1;
+                }
+            }
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let next = read_clipboard();
+            if !next.is_empty() && next != raw {
+                raw = next;
+                break;
+            }
+        }
+    }
+}
+
 fn cmd_cookies(ctx: &Ctx, run: bool) -> i32 {
     if !queue::snapshot(&ctx.paths).iter().any(|i| status(i) == "cookies") {
         println!("nothing is waiting on a Brave sign-in");
@@ -340,7 +377,7 @@ fn cmd_cookies(ctx: &Ctx, run: bool) -> i32 {
 
 fn help(ctx: &Ctx, cmd: &str) -> i32 {
     println!("{HEADER}");
-    println!("usage: ytq | ytq clip | ytq add URL... | ytq run | ytq status | ytq cookies | ytq transcript URL... | ytq list | ytq retry URL... | ytq forget URL... | ytq clear");
+    println!("usage: ytq | ytq clip | ytq add URL... | ytq run | ytq status | ytq cookies | ytq transcript URL... | ytq talk URL | ytq list | ytq retry URL... | ytq forget URL... | ytq clear");
     println!();
     let conf = &ctx.paths.ytq_config;
     println!("config: {} ({})", ctx.tilde(&conf.to_string_lossy()), if conf.is_file() { "found" } else { "not there -- the defaults apply" });
@@ -664,7 +701,7 @@ pub fn main(argv: &[String]) -> i32 {
             let mut failed = false;
             for u in &args[1..] {
                 let u = as_url(u).unwrap_or_else(|| u.clone());
-                if !talks(&u) {
+                if !talks(&u) && !is_x_post(&u) {
                     println!("not a YouTube video: {u}");
                     failed = true;
                     continue;
@@ -680,6 +717,35 @@ pub fn main(argv: &[String]) -> i32 {
                 }
             }
             i32::from(failed)
+        }
+        "talk" if args.len() == 2 || (args.len() == 3 && args[2] == "-") => {
+            let url = as_url(&args[1]).unwrap_or_else(|| args[1].clone());
+            let raw = if args.len() == 3 {
+                let mut b = Vec::new();
+                if let Err(e) = std::io::Read::read_to_end(&mut std::io::stdin(), &mut b) {
+                    eprintln!("ytq: cannot read standard input: {e}");
+                    return 1;
+                }
+                String::from_utf8_lossy(&b).into_owned()
+            } else {
+                read_clipboard()
+            };
+            let runner = Runner::new(ctx.paths.clone(), ctx.home.clone(), ctx.s.clone(), ctx.mode);
+            // At a terminal the clipboard is as likely to hold the URL just
+            // pasted into this very command, so it waits for the replies.
+            if args.len() == 2 && is_x_post(&url) && std::io::stdin().is_terminal() {
+                return talk_wait(&ctx, &runner, &url, raw);
+            }
+            match runner.talk(&url, &raw) {
+                Ok((path, fresh, n)) => {
+                    println!("{fresh} new, {n} in {}", ctx.tilde(&path));
+                    0
+                }
+                Err(why) => {
+                    eprintln!("ytq: {why}");
+                    1
+                }
+            }
         }
         "tui" => {
             let runner = Arc::new(Runner::new(ctx.paths.clone(), ctx.home.clone(), ctx.s.clone(), Mode::Quiet));

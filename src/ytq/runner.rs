@@ -32,8 +32,8 @@ use crate::ytq::log::{log, say, splitlines, Mode};
 use crate::ytq::queue::{self, status, text, title_or_url, RunLock};
 use crate::ytq::settings::{DEFAULT_COMMENTS, DEFAULT_FORMAT, DEFAULT_SUBS};
 use crate::ytq::term::printable;
-use crate::ytq::urls::{first_id, is_hn_item, is_reddit_post, is_torrent, is_x_post, py_strip, short, talks};
-use crate::ytq::{brave, playlist, sys, textwrap, warm, Paths, DOWNLOADABLE, PENDING};
+use crate::ytq::urls::{first_id, is_hn_item, is_reddit_post, is_torrent, is_x_post, py_strip, short, talks, x_post_id};
+use crate::ytq::{brave, playlist, seen, sys, talk, textwrap, warm, Paths, DOWNLOADABLE, PENDING};
 
 pub const COOKIE_WORDS: [&str; 13] =
     ["sign in", "log in", "login", "cookies", "age", "bot", "private video", "members", "premium", "confirm you", "403", "restricted", "subscriber"];
@@ -267,7 +267,10 @@ fn file_sha256(path: &str) -> io::Result<String> {
 /// embed endpoint, which copal_twitter falls back on, takes no account and
 /// since December 2026 answers every post with 403. Waiting on a Brave
 /// sign-in for one of these waits for nothing.
-pub const NOT_COOKIE_WORDS: [&str; 2] = ["embed endpoint", "syndication endpoint"];
+///
+/// So is a post that is gone, whose error is the post's own number and a few
+/// words, and one number in fifty has a 403 in it.
+pub const NOT_COOKIE_WORDS: [&str; 4] = ["embed endpoint", "syndication endpoint", "this post is gone", ": suspended"];
 
 pub fn cookie_problem(text: &str) -> bool {
     let t = text.to_lowercase();
@@ -446,10 +449,16 @@ impl Runner {
         let tag = short(url);
         let t0 = sys::now();
         let format = self.s.get("FORMAT").cloned().unwrap_or_else(|| DEFAULT_FORMAT.into());
-        let ran = run_timeout(
-            Command::new("yt-dlp").args(["--simulate", "--no-playlist", "--no-warnings", "-f", &format, "--print", "%(title)s\t%(height)s\t%(ext)s", "--", url]),
-            180,
-        );
+        // A post's words are kept from here (see seen.rs), on two lines ahead
+        // of the title: neither can hold a newline, and a title can.
+        let post = seen::is_post(url);
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args(["--simulate", "--no-playlist", "--no-warnings", "-f", &format]);
+        if post {
+            cmd.args(NAME_OPTS).args(["--print", concat!("video:STEM ", "%(safe_head&{}_|)s%(safe_id)s"), "--print", META_PRINT]);
+        }
+        cmd.args(["--print", "%(title)s\t%(height)s\t%(ext)s", "--", url]);
+        let ran = run_timeout(&mut cmd, 180);
         match ran {
             Ran::TimedOut => {
                 self.log(&format!("{tag}: check: yt-dlp gave no answer in 180 s"));
@@ -463,6 +472,7 @@ impl Runner {
             Ran::Done(code, out, err) => {
                 let took = sys::now() - t0;
                 let out = py_strip(&out);
+                let out = if post && code == 0 { self.keep_words(url, out) } else { out };
                 if code == 0 && !out.is_empty() {
                     let first = splitlines(out).first().copied().unwrap_or("");
                     let mut f: Vec<&str> = first.split('\t').collect();
@@ -491,6 +501,126 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Keep what the check read of a post, and give back the rest of its
+    /// output: the title line, which is all another site's check prints.
+    fn keep_words<'a>(&self, url: &str, out: &'a str) -> &'a str {
+        let mut rest = out;
+        let mut take = |prefix: &str| -> Option<&'a str> {
+            let (line, after) = rest.split_once('\n')?;
+            let got = line.strip_prefix(prefix)?;
+            rest = after;
+            Some(got)
+        };
+        let (stem, meta) = (take("STEM "), take("META "));
+        if let (Some(stem), Some(Ok(meta))) = (stem.filter(|s| seen::good_stem(s)), meta.map(json::parse)) {
+            let mut meta = clean_info(meta, LONG_FIELDS);
+            if let Value::Obj(m) = &mut meta {
+                m.retain(|(k, _)| !FORMAT_FIELDS.contains(&k.as_str()) && k != "subtitles");
+            }
+            if let Err(e) = seen::keep(&self.paths, url, stem, meta) {
+                self.log(&format!("{}: the post's words could not be kept: {e}", short(url)));
+            }
+        }
+        rest
+    }
+
+    /// The `.txt` of a post that could not be downloaded, from what its check
+    /// read: what the failed line says about it, or nothing. A file that is
+    /// there already is from a download that worked, and is left alone.
+    fn words_file(&self, url: &str, err: &str) -> String {
+        let Some((stem, read, meta)) = seen::get(&self.paths, url) else { return String::new() };
+        let dir = self.setting("DIR");
+        let path = format!("{}/{stem}.txt", dir.trim_end_matches('/'));
+        if Path::new(&path).exists() {
+            return String::new();
+        }
+        let body = format!(
+            "{}Download\n  None: {}\n  These are the post's words as they were read when it was queued.\n",
+            notes_at(&meta, url, None, None, read),
+            one_line(err)
+        );
+        match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, body)) {
+            Ok(()) => {
+                self.log(&format!("{}: its words, from when it was queued: {path}", short(url)));
+                format!(" -- its words are kept: {}", basename(&path))
+            }
+            Err(e) => {
+                self.log(&format!("{}: its words could not be written to {path}: {e}", short(url)));
+                String::new()
+            }
+        }
+    }
+
+    /// `ytq talk`: the replies in `raw`, copied from X, into the post's
+    /// `.txt`. The file, how many are new, and how many it has. A post with no
+    /// file gets one, from its check if that was kept: its replies can still
+    /// be there when the post is not.
+    pub fn talk(&self, url: &str, raw: &str) -> Result<(String, usize, usize), String> {
+        let id = x_post_id(url).ok_or("not a link to an X post; ytq reads the discussion of YouTube, Reddit and Hacker News itself")?;
+        let found = talk::parse(raw, sys::now());
+        if found.is_empty() {
+            return Err("no replies in what was copied: select them on the post's page, from the first name down, copy, and run this again".into());
+        }
+        let author = url.split('/').nth(3).unwrap_or("");
+        let (path, txt) = match self.txt_of(id) {
+            Some(p) => {
+                let txt = fs::read_to_string(&p).map_err(|e| format!("cannot read {p}: {e}"))?;
+                (p, txt)
+            }
+            None => {
+                let (stem, read, meta) = seen::get(&self.paths, url).unwrap_or_else(|| {
+                    let who: String = author.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(15).collect();
+                    let meta = Value::obj(vec![
+                        ("title", Value::str(format!("A post by @{who} on X"))),
+                        ("extractor_key", Value::str("Twitter")),
+                        ("uploader_id", Value::str(&who)),
+                    ]);
+                    (format!("{who}-X_post_{id}"), sys::now(), meta)
+                });
+                let dir = self.setting("DIR");
+                fs::create_dir_all(&dir).map_err(|e| format!("cannot make {dir}: {e}"))?;
+                (format!("{}/{stem}.txt", dir.trim_end_matches('/')), notes_at(&meta, url, None, None, read))
+            }
+        };
+        let (out, fresh, n) = talk::merge(&txt, &found, author);
+        if fresh > 0 {
+            // Written beside and renamed: the file may hold what cannot be had again.
+            let tmp = format!("{path}.tmp");
+            fs::write(&tmp, out).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("cannot write {path}: {e}")
+            })?;
+        }
+        self.log(&format!("{}: conversation: {fresh} new of {} pasted, {n} in {path}", short(url), found.len()));
+        Ok((path, fresh, n))
+    }
+
+    /// The newest `.txt` in DIR or ARCHIVE_DIR whose URL row names X post `id`.
+    fn txt_of(&self, id: &str) -> Option<String> {
+        let mut dirs = vec![self.setting("DIR"), archive_dir_of(&self.s)];
+        dirs.dedup();
+        let mut best: Option<(std::time::SystemTime, String)> = None;
+        for f in dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".txt") || name.starts_with('.') {
+                continue;
+            }
+            let mut top = Vec::new();
+            let read = fs::File::open(f.path()).and_then(|h| h.take(8192).read_to_end(&mut top));
+            let top = String::from_utf8_lossy(&top);
+            // The first URL row is ytq's; one in the description comes later.
+            let its = top.lines().find_map(|l| l.strip_prefix("  URL:")).and_then(|u| x_post_id(u.trim()));
+            if read.is_err() || its != Some(id) {
+                continue;
+            }
+            let when = f.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().map_or(true, |(t, _)| when > *t) {
+                best = Some((when, f.path().to_string_lossy().into_owned()));
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     /// `claim()`: the next download of one lane, the torrents' or everything
@@ -780,7 +910,10 @@ impl Runner {
             let mut fetched: Option<Result<Fetched, String>> = None;
             // A Hacker News item has a discussion but nothing to transcribe:
             // its card is the story's text, which the notes have already.
-            if !fname.is_empty() && !subs.is_empty() && talks(&url) && !is_hn_item(&url) {
+            // An X video often has X's own captions; a post without a video,
+            // and a video without them, is asked once and has none.
+            let on_x = is_x_post(&url);
+            if !fname.is_empty() && !subs.is_empty() && (on_x || talks(&url)) && !is_hn_item(&url) {
                 live.set("phase", Value::str("fetching the transcript"));
                 live.set("since", Value::Num(sys::now()));
                 live.set("last", Value::str(""));
@@ -788,7 +921,7 @@ impl Runner {
                 if self.update(&url, vec![("progress", Value::str("transcript")), ("live", live.clone())]).is_some() {
                     let tmpl = format!("{}.%(ext)s", splitext(&fname).0.replace('%', "%%"));
                     let tcmd = if with_cookies { brave_cmd(&self.s) } else { vec!["yt-dlp".into()] };
-                    let mut got = self.fetch_transcript(&url, &tmpl, &tcmd, taggable);
+                    let mut got = self.fetch_transcript(&url, &tmpl, &tcmd, taggable && !on_x);
                     if let Ok(f) = got {
                         got = Ok(if self.wants_warming(&f) {
                             live.set("phase", Value::str("playing it in Brave, for the captions"));
@@ -882,6 +1015,14 @@ impl Runner {
                     }
                 }
             }
+            // Replies pasted under an earlier download of the same post are in
+            // the .txt that is about to be written over.
+            let pasted = if on_x {
+                let old = format!("{}/{}.txt", stem_home.trim_end_matches('/'), basename(&stem));
+                fs::read_to_string(old).ok().and_then(|t| talk::section(&t).map(str::to_string))
+            } else {
+                None
+            };
             let mut also = "";
             // Two jobs, not one. The transcript needs a YouTube video and a
             // SUBS list; the notes need neither and are owed to every download,
@@ -905,7 +1046,7 @@ impl Runner {
             } else if !fname.is_empty() {
                 if let Some(Err(why)) = &captions {
                     self.log(&format!("{tag}: transcript: none -- {why}"));
-                    also = " (no transcript)";
+                    also = if on_x && why.starts_with(NO_CAPTIONS) { " + notes" } else { " (no transcript)" };
                 }
                 live.set("phase", Value::str("writing the notes"));
                 live.set("since", Value::Num(sys::now()));
@@ -953,6 +1094,14 @@ impl Runner {
                     }
                 }
             }
+            if let Some(section) = pasted {
+                let path = format!("{stem}.txt");
+                let kept = fs::read_to_string(&path).and_then(|t| fs::write(&path, format!("{}\n\n{section}", t.trim_end_matches('\n'))));
+                match kept {
+                    Ok(()) => self.log(&format!("{tag}: the replies pasted earlier are kept in {path}")),
+                    Err(e) => self.log(&format!("{tag}: the replies pasted earlier could not be kept in {path}: {e}")),
+                }
+            }
             // Staged: the finished files go where they belong, once each. The
             // video to DIR, the capture to ARCHIVE_DIR, the .txt beside
             // whichever of them names it. One that cannot go stays in WORK,
@@ -985,6 +1134,7 @@ impl Runner {
                     }
                 }
             }
+            seen::drop(&self.paths, &url);
             if self.update(&url, vec![("status", Value::str("done")), ("file", Value::str(&kept)), ("progress", Value::str("")), ("error", Value::str("")), ("live", Value::Obj(Vec::new()))]).is_some() {
                 self.say(&format!("done: {}{also}{talk}{not_archived}{left}", if kept.is_empty() { title.as_str() } else { basename(&kept) }), false);
                 // A playlist that goes on by itself (N) queues its next one now.
@@ -1012,7 +1162,8 @@ impl Runner {
             self.update(&url, clear("retry"));
             self.log(&format!("retry later: {url}: {err}"));
         } else if self.update(&url, clear("failed")).is_some() {
-            self.say(&format!("failed: {title} -- {err}"), true);
+            let words = self.words_file(&url, &err);
+            self.say(&format!("failed: {title} -- {err}{words}"), true);
         }
         End::Finished
     }
@@ -1450,7 +1601,14 @@ impl Runner {
                     .map(|p| basename(&p).to_string())
             }
         };
-        self.write_transcript(url, &got.stem, video.as_deref(), &got.meta, &lang, &text)
+        let old = fs::read_to_string(format!("{}.txt", got.stem)).unwrap_or_default();
+        let path = self.write_transcript(url, &got.stem, video.as_deref(), &got.meta, &lang, &text)?;
+        // The replies pasted into the file this one replaced: ytq talk's.
+        if let Some(section) = talk::section(&old) {
+            let new = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            fs::write(&path, format!("{}\n\n{section}", new.trim_end_matches('\n'))).map_err(|e| format!("cannot keep the pasted replies in {path}: {e}"))?;
+        }
+        Ok(path)
     }
 
     /// `{stem}.txt`: the notes, then the captions as plain text.
@@ -1540,7 +1698,7 @@ impl Runner {
             if vtts.is_empty() { "none".to_string() } else { vtts.iter().map(|v| basename(v)).collect::<Vec<_>>().join(", ") }
         ));
         let captions = if vtts.is_empty() {
-            let last = errs.last().map(|s| s.to_string()).unwrap_or_else(|| format!("no captions matching {subs}"));
+            let last = errs.last().map(|s| s.to_string()).unwrap_or_else(|| format!("{NO_CAPTIONS} {subs}"));
             Err(first_chars(&one_line(&last), 300))
         } else {
             let lang = vtts[0][stem.len() + 1..vtts[0].len() - ".vtt".len()].to_string();
@@ -1694,6 +1852,9 @@ fn own_path(path: &str, dir: &str, url: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Why there is no transcript when nothing went wrong.
+const NO_CAPTIONS: &str = "no captions matching";
 
 /// What the transcript run brought back.
 struct Fetched {
@@ -2156,11 +2317,14 @@ pub fn notes_head(meta: &Value, url: &str, lang: Option<&str>, video: Option<&st
         // yt-dlp takes the uploader's captions over automatic ones in the same
         // language, so a language among 'subtitles' is the uploader's.
         let theirs = matches!(meta.get("subtitles"), Some(Value::Obj(m)) if m.iter().any(|(k, _)| k == lang));
-        let source = if theirs { "written by the uploader" } else { "automatic: YouTube's speech recognition, not verbatim" };
+        // X's come to yt-dlp as the uploader's whoever wrote them, and X
+        // writes nearly all of them.
+        let x = site == "Twitter";
+        let source = if x { "from X: nearly always its speech recognition, not verbatim" } else if theirs { "written by the uploader" } else { "automatic: YouTube's speech recognition, not verbatim" };
         rows.push(("Captions", format!("{lang}, {source}")));
         // Every language the uploader wrote captions in, the one taken or not:
         // a translation they paid for says who the video was for.
-        if let Some(Value::Obj(m)) = meta.get("subtitles") {
+        if let Some(Value::Obj(m)) = meta.get("subtitles").filter(|_| !x) {
             let langs: Vec<&str> = m.iter().map(|(k, _)| k.as_str()).filter(|k| *k != "live_chat").collect();
             if langs.len() > 1 || (langs.len() == 1 && langs[0] != lang) {
                 rows.push(("Subtitles", format!("{}, by the uploader", langs.join(", "))));
